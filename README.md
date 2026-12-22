@@ -1,201 +1,252 @@
 [![PyPI version](https://img.shields.io/pypi/v/py-automl-lib.svg?color=4c1)](https://pypi.org/project/py-automl-lib/)
 
 # automl: Automated Machine Learning
-## Intro
-automl is a python project focussed on automating much of the machine learning efforts encountered in zero-dimensional regression and classification (and thus not multidimensional data such as for a CNN). It relies on existing Python packages Sci-Kit Learn, Optuna and model specific packages LightGBM, CatBoost and XGBoost.
 
-automl works by assessing the performance of various machine-learning models for a set number of trials over a pre-defined range of hyperparameters. During succesive trials the hyperparameters are optimized following a user-defined methodology (the default optimisation uses Bayesian search). Unpromising trials are stopped (pruned) early by assessing performance on an incrementally increasing fraction of training data, saving computational resources. Hyperparameter optimization trials are stored locally on disk, allowing the training to be picked up after interuption. The best trials of the defined models are reloaded and combined, or stacked, to form a final model. This final model is assessed and, due to the nature of stacking, tends to outperform any of its constituting models.
+automl finds, tunes and combines machine-learning models for tabular regression and classification. It uses scikit-learn, LightGBM, XGBoost, CatBoost and Optuna.
 
-automl contains several additional functionalities beyond the hyperoptimization and stacking of models: 
-* scaling of the input `X`-matrix (tested for on default)
-* normal transformation of the `y`-matrix (tested for on default)
-* PCA compression
-* spline transformation
-* polynomial expansion
-* categorical feature support (nominal and ordinal)
-* bagging of weak models in addition to optimized models
-* custom loss functions, carried through optimization, early stopping, training, stacking and evaluation
-* group-level losses for multi-index data (e.g. targets only valid on a coarser scale than the observations)
-* multithreading
-* feature-importance analyses with `shap`
-
+1. **Optimize**: Optuna tunes the hyperparameters, the scaling of `X` and (for regression) the transformation of `y`. Weak trials stop early.
+2. **Select**: automl takes the best trial of each model.
+3. **Stack**: automl combines the selected models into one final model and evaluates it on test data.
 
 ## Installation
-Create a new environment to prevent pip install from breaking anything. Include Python version 3.11
+Create and activate a new environment with Python 3.11 or 3.12:
 ```
 conda create -n ENVNAME -c conda-forge python=3.11
-```
-
-Activate new environment
-```
 conda activate ENVNAME
 ```
 
-Pip install 
+Install the package:
 ```
 python3 -m pip install py-automl-lib
 ```
 
-Optionally include the `shap` package for feature-importance analyses (see `example_notebook.ipynb` chapter 7.)
+Optionally, include `shap` for feature-importance analyses:
 ```
-python3 -m pip install py-automl-lib[shap]
+python3 -m pip install "py-automl-lib[shap]"
 ```
-
 
 ## Use
 
-For a more detailed example checkout `examples/example_notebook.ipynb`
-
-Minimal use case regression:
+### Minimal
 ```python
-from sklearn.metrics import r2_score
+import pandas as pd
+from sklearn.datasets import make_regression
 from automl import AutomatedRegression
 
-X, y = make_regression(n_samples=1000, n_features=10, n_informative=2, random_state=42)
+X, y = make_regression(n_samples=1000, n_features=5, noise=10, random_state=42)
+X = pd.DataFrame(X, columns=['a', 'b', 'c', 'd', 'e'])
 
 regression = AutomatedRegression(
     y=y,
     X=X,
     n_trial=10,
-    timeout_study=100
-    metric_optimise=r2_score,
-    optimisation_direction='maximize',
     models_to_optimize=['bayesianridge', 'lightgbm'],
+    write_folder='results/minimal',
     )
-    
+
 regression.apply()
-regression.summary
+regression.summary  # {model: [[mean, std] per metric]}, for each model and for 'stacked'
+regression.y_pred   # predictions of the stacked model for regression.X_test
 ```
 
-Expanded options use case regression:
+Use a new `write_folder` for each experiment. If the folder contains earlier trials, automl skips the optimization and uses those trials.
+
+The next examples use the same `X` and `y`. The [example notebook](https://github.com/owenodriscoll/AutoML/blob/main/examples/example_notebook.ipynb) shows more cases.
+
+### Expanded options
+Only `y` and `X` are necessary. This example shows the other options, except those for [groups](#grouped-data).
+
 ```python
-from optuna.samplers import TPESampler
 from optuna.pruners import HyperbandPruner
-from sklearn.metrics import r2_score
+from optuna.samplers import TPESampler
+from sklearn.metrics import mean_absolute_error, r2_score
 from sklearn.model_selection import KFold
-from automl import AutomatedRegression
 
-X, y = make_regression(n_samples=1000, n_features=10, n_informative=2, random_state=42)
-
-# -- adding categorical features
-df_X = pd.DataFrame(X)
-df_X['nine'] = pd.cut(df_X[9], bins=[-float('Inf'), -3, -1, 1, 3, float('Inf')], labels=['a', 'b', 'c', 'd', 'e'])
-df_X['ten'] = pd.cut(df_X[9], bins=[-float('Inf'), -1, 1, float('Inf')], labels=['A', 'B', 'C'])
-df_y = pd.Series(y)
+# -- add categorical features
+inf = float('inf')
+X_cat = X.assign(
+    colour=pd.cut(X['a'], bins=[-inf, -0.5, 0.5, inf], labels=['red', 'green', 'blue']),
+    size=pd.cut(X['b'], bins=[-inf, 0, inf], labels=['1_small', '2_large']),
+    )
 
 regression = AutomatedRegression(
-    y=df_y,
-    X=df_X,
-    test_frac=0.2,
-    fit_frac=[0.2, 0.4, 0.6, 1],
-    n_trial=50,
-    timeout_study=600,
-    timeout_trial=120,
-    metric_optimise=r2_score,
-    optimisation_direction='maximize',
-    cross_validation=KFold(n_splits=5, shuffle=True, random_state=42),
-    sampler=TPESampler(seed=random_state),
-    pruner=HyperbandPruner(min_resource=1, max_resource='auto', reduction_factor=3),
-    reload_study=False,
-    reload_trial_cap=False,
-    write_folder='/auto_regression_test',
-    models_to_optimize=['bayesianridge', 'lightgbm'],
-    nominal_columns=['nine'],
-    ordinal_columns=['ten'],
-    pca_value=0.95,
-    spline_value={'n_knots': 5, 'degree':3},
+    y=y,
+    X=X_cat,
+
+    # -- models
+    models_to_optimize=['bayesianridge', 'lassolars', 'lightgbm'],
+    models_to_assess=['bayesianridge', 'lightgbm'],  # models to stack (default: models_to_optimize)
+    n_weak_models=2,                                 # extra random trials to stack, per model
+    stacking_meta_learner='loss',                    # 'loss': weights that optimize the metric, or 'ridge'
+
+    # -- metrics
+    metric_optimise=r2_score,                        # function or CustomLoss, not a lambda
+    optimisation_direction='maximize',               # or 'minimize'
+    metric_assess=[mean_absolute_error, r2_score],   # extra metrics in the summary
+
+    # -- features
+    nominal_columns=['colour'],                      # one-hot encoding
+    ordinal_columns=['size'],                        # integer encoding, in alphabetical order
+    spline_value={'n_knots': 5, 'degree': 3},        # trials with and without spline and polynomial features
     poly_value={'degree': 2, 'interaction_only': True},
-    boosted_early_stopping_rounds=100,
-    n_weak_models=5,
+    pca_value={'n_components': 0.95},                # always applied if set
+
+    # -- target transformation (default: optimized), {'skip': True} disables it
+    transformer_kwargs={'n_quantiles': 200, 'output_distribution': 'normal'},
+
+    # -- optimization
+    n_trial=50,                                      # per model
+    timeout_study=600,                               # seconds per model
+    timeout_trial=120,                               # seconds, not for catboost, n_jobs > 1 or Windows
+    n_jobs=1,                                        # parallel trials
+    sampler=TPESampler(seed=42),
+    pruner=HyperbandPruner(min_resource=1, max_resource='auto', reduction_factor=3),
+    boosted_early_stopping_rounds=100,               # lightgbm, xgboost and catboost
+
+    # -- validation
+    test_frac=0.2,                                   # test data, not used for optimization
+    cross_validation=KFold(n_splits=5, shuffle=True, random_state=42),
+    fit_frac=[0.2, 0.4, 0.6, 1],                     # data fractions after which weak trials can stop
+
+    # -- storage
+    write_folder='results/expanded',
+    reload_study=False,                              # True: add trials to an earlier run
+    reload_trial_cap=False,                          # True: n_trial includes the earlier trials
+    overwrite_stacked_model=False,                   # True: replace the saved stacked model
+
+    # -- other
     random_state=42,
+    warning_verbosity='ignore',                      # or for example 'always'
+    show_progress_bar=False,
     )
 
 regression.apply()
-regression.summary
-    
 ```
 
-Failures during optimization do not stop the run: a failing trial or model is skipped and reported with an `OptimisationFailureWarning`, at any `warning_verbosity`. Failing trials are stored as pruned, with the reason in their `failure` user attribute, so that the sampler moves away from those settings. If no model remains, `summary` stays empty.
+### Models
 
-## Testing
-
-Install the test dependencies and run the suite from the root of the repository:
-```
-python3 -m pip install -e ".[test]"
-pytest                  # everything, a few minutes
-pytest -m "not slow"    # quick subset, excludes exhaustive tests of all models and settings
-pytest --cov            # with coverage, fails below the threshold in pyproject.toml
-pytest -rx              # lists the known bugs
-```
-
-GitHub Actions runs on every pull request, on pushes to `main` and `dev`, and weekly, as dependencies are not pinned and new releases can break the package without any change here. Each run, on Python 3.11 and 3.12:
-
-1. builds the package, installs it in a clean environment without test dependencies, checks for dependency conflicts and runs it (`.github/smoke_test.py`)
-2. runs the test suite with coverage
-
-The `CI passed` check combines these results, and is the one to require in the branch rules of the repository.
-
-An `OptimisationFailureWarning` fails a test unless the test expects it with `pytest.warns`. A failing trial only warns, so a test would otherwise pass on a broken model.
-
-Known bugs are recorded as `@pytest.mark.xfail(reason="BUG: ...")` tests describing the correct behaviour. These are strict: after fixing a bug its test fails as `XPASS(strict)` until the marker is removed.
-
-## Custom losses
-
-The loss passed as `metric_optimise` is used in every stage of the learning:
-
-| Stage | How the loss is used |
+| Task | Names |
 |---|---|
-| Hyperparameter optimization | Scores the cross-validation folds |
-| Early stopping (`lightgbm`, `xgboost`, `catboost`) | Evaluation metric on the validation fold |
-| Training of boosted regression models | Training objective, from its gradient and hessian |
-| Stacking (`stacking_meta_learner='loss'`) | Non-negative weights of the models are chosen to optimise the loss |
-| Evaluation | Always reported, as last metric in `summary` |
+| Both | `dummy`, `lightgbm`, `xgboost`, `catboost`, `adaboost`, `gradientboost`, `histgradientboost`, `knn`, `sgd`, `bagging` |
+| Regression only | `bayesianridge`, `lassolars`, `elasticnet`, `svr` |
+| Classification only | `svc` |
 
-A plain metric `(y_true, y_pred) -> float` suffices for all stages but training. For training, the boosted models need the gradient and hessian of the loss. These are known for common metrics (e.g. `r2_score` and `mean_squared_error` train on squared error, `mean_absolute_error` on absolute error). For other metrics, supply them with `CustomLoss`; otherwise the models train on their default objective and a `LossFallbackWarning` is issued.
+### Classification
+`AutomatedClassification` has the same options. Set `needs_proba=True` for metrics that need class probabilities.
+```python
+from sklearn.metrics import log_loss
+from automl import AutomatedClassification, CustomLoss
 
+classification = AutomatedClassification(
+    y=(y > 0).astype(int),
+    X=X,
+    metric_optimise=CustomLoss(log_loss, needs_proba=True),
+    optimisation_direction='minimize',
+    n_trial=10,
+    models_to_optimize=['lightgbm', 'histgradientboost'],
+    write_folder='results/classification',
+    )
+
+classification.apply()
+```
+
+### Custom loss
+automl uses `metric_optimise` for optimization, early stopping, stacking and evaluation. To also train LightGBM, XGBoost and CatBoost regressors on it, supply the gradient and hessian of the summed loss.
 ```python
 import numpy as np
-from automl import AutomatedRegression, CustomLoss
+from automl import CustomLoss
 
-def ratio_error(y_true, y_pred):
-    """Squared error of the ratio of two targets"""
-    y_true, y_pred = np.asarray(y_true), np.asarray(y_pred)
-    return np.mean((y_true[:, 0] / y_true[:, 1] - y_pred[:, 0] / y_pred[:, 1]) ** 2)
+def weights(error):
+    return np.where(error < 0, 3, 1)  # predictions that are too low cost three times more
 
-def ratio_error_grad_hess(y_true, y_pred):
-    """Gradient and diagonal hessian w.r.t. y_pred, of the summed loss (LightGBM/XGBoost convention)"""
-    r_true, r_pred = y_true[:, 0] / y_true[:, 1], y_pred[:, 0] / y_pred[:, 1]
-    d_ratio = np.c_[1 / y_pred[:, 1], -y_pred[:, 0] / y_pred[:, 1] ** 2]
-    return 2 * (r_pred - r_true)[:, None] * d_ratio, 2 * d_ratio ** 2
+def asymmetric_error(y_true, y_pred):
+    error = np.ravel(y_pred) - np.ravel(y_true)  # ravel, because the shapes can differ
+    return np.mean(weights(error) * error ** 2)
+
+def asymmetric_grad_hess(y_true, y_pred):
+    error = y_pred - y_true
+    return 2 * weights(error) * error, 2 * weights(error)
 
 regression = AutomatedRegression(
-    y=df_y,  # two target columns
-    X=df_X,
-    metric_optimise=CustomLoss(ratio_error, grad_hess=ratio_error_grad_hess),
+    y=y,
+    X=X,
+    metric_optimise=CustomLoss(asymmetric_error, grad_hess=asymmetric_grad_hess),
     optimisation_direction='minimize',
-    models_to_optimize=['xgboost', 'bayesianridge'],
+    n_trial=10,
+    models_to_optimize=['lightgbm', 'xgboost'],
+    write_folder='results/custom_loss',
     )
+
+regression.apply()
 ```
+A `LossFallbackWarning` tells you when a model cannot train on the loss. See `help(CustomLoss)` for the limits, and the [custom loss notebook](https://github.com/owenodriscoll/AutoML/blob/main/examples/custom_loss_demo.ipynb) for more examples.
 
-For classification, set `CustomLoss(metric, needs_proba=True)` for metrics requiring class probabilities (e.g. `log_loss`). Classifiers always train on their default objective.
-
-Limitations:
-* only `lightgbm`, `xgboost` and `catboost` train on custom objectives; other models still use the loss for optimization and stacking
-* for multi-output, only `xgboost` (fitted on all targets jointly) trains on a loss combining targets; models wrapped per target fall back
-* `catboost` evaluates custom objectives on chunks of rows, so its `grad_hess` must be element-wise and group-level objectives fall back
-
-### Group-level losses
-
-With `group_by_index_columns`, targets and predictions are aggregated per group (with `agg_func`) before the loss is calculated, in all stages above. The models are thereby constrained to fit the target on the scale of the groups, while deviations within groups are only constrained by regularisation. Training on group-level gradients requires `agg_func` to be `'mean'`/`np.nanmean` or `'sum'`. The train-test split and the cross-validation (`GroupKFold` by default) keep groups together, preventing leakage between training and validation data.
-
+### Multiple targets
+Supply a `y` with two or more columns. The metric then receives all targets at once and must return one number.
 ```python
 regression = AutomatedRegression(
-    y=df_y,  # multi-index ['safe', 'group', 'index']
-    X=df_X,
-    metric_optimise=r2_score,
-    optimisation_direction='maximize',
-    group_by_index_columns=['safe'],
-    agg_func='mean',
-    models_to_optimize=['lightgbm', 'xgboost', 'bayesianridge'],
+    y=pd.DataFrame({'first': y, 'second': y + 10 * X['a']}),
+    X=X,
+    n_trial=10,
+    models_to_optimize=['bayesianridge', 'xgboost'],
+    write_folder='results/multiple_targets',
     )
+
+regression.apply()
+```
+
+### Grouped data
+Use this if the target is only valid for groups of rows. automl aggregates the targets and predictions per group before it calculates the loss. It also keeps each group together in all data splits.
+```python
+index = pd.MultiIndex.from_product([range(100), range(10)], names=['site', 'sample'])
+
+regression = AutomatedRegression(
+    y=pd.Series(y, index=index),
+    X=X.set_index(index),
+    group_by_index_columns=['site'],
+    agg_func='mean',  # 'mean' and 'sum' also apply to the training of lightgbm and xgboost
+    n_trial=10,
+    models_to_optimize=['bayesianridge', 'lightgbm'],
+    write_folder='results/grouped',
+    )
+
+regression.apply()
+```
+
+### Continue, reload and explain
+```python
+import cloudpickle
+
+# -- add 10 trials to the minimal example
+regression = AutomatedRegression(
+    y=y,
+    X=X,
+    n_trial=10,
+    models_to_optimize=['bayesianridge', 'lightgbm'],
+    write_folder='results/minimal',
+    reload_study=True,
+    overwrite_stacked_model=True,
+    )
+
+# -- the three steps of apply()
+regression.model_hyperoptimise()
+regression.model_select_best()
+regression.model_evaluate()
+
+# -- load the stacked model
+with open('results/minimal/stacked_model.cloudpickle', 'rb') as f:
+    model = cloudpickle.load(f)
+model.predict(X)
+
+# -- feature importance, needs shap and numeric features
+shap_values, data = regression.model_feature_importance(n_train_points=50, n_test_points=50)
+```
+
+If a trial or model fails, automl gives an `OptimisationFailureWarning` and continues with the others.
+
+## Development
+```
+python3 -m pip install -e ".[test]"
+pytest -m "not slow"    # quick tests
+pytest                  # all tests
 ```
